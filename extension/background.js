@@ -78,22 +78,35 @@ function safeHost(url) {
 }
 
 async function fetchWithTimeout(url, options, timeoutMs) {
-  const controller = new AbortController();
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, timeoutMs);
-  try {
-    return await fetch(url, { ...options, signal: controller.signal });
-  } catch (err) {
-    if (timedOut || err?.name === "AbortError") {
-      throw new Error(`请求超时（超过 ${Math.round(timeoutMs / 1000)} 秒无响应，域名: ${safeHost(url)}）`);
+  const retryDelays = [2000, 4000, 7000];
+  let lastResp = null;
+
+  for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+    try {
+      const resp = await fetch(url, { ...options, signal: controller.signal });
+      lastResp = resp;
+      // Retry automatically on upstream congestion (429 / 502 / 503 / 504)
+      if ((resp.status === 429 || resp.status === 502 || resp.status === 503 || resp.status === 504) && attempt < retryDelays.length) {
+        await cdpSleep(retryDelays[attempt]);
+        continue;
+      }
+      return resp;
+    } catch (err) {
+      if (timedOut || err?.name === "AbortError") {
+        throw new Error(`请求超时（超过 ${Math.round(timeoutMs / 1000)} 秒无响应，域名: ${safeHost(url)}）`);
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
     }
-    throw err;
-  } finally {
-    clearTimeout(timer);
   }
+  return lastResp;
 }
 
 async function callGeminiViaOpenAi(config, promptText, audioBase64, mimeType, timeoutMs) {
