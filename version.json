@@ -1,5 +1,5 @@
 {
-  "version": "1.0.14",
+  "version": "1.1.0",
   "download_url": "https://github.com/Spesxxx/big-asr-helper/releases/latest/download/big-asr-helper-extension.zip",
-  "notes": "v1.0.14：支持插件内「⚡ 一键更新」自动后台覆盖并热重启扩展（Mac/Windows 双平台）"
+  "notes": "v1.1.0：正式兼容「后处理 Refine」任务（双模式自动识别：留/弃判定+ASR修正+[Y/M] ITN+{A}停顿词+补标点+西葡防过转+全量校验）"
 }

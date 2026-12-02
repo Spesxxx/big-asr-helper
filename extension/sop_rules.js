@@ -668,6 +668,183 @@
     return normalizeTimings(out, totalDurationMs || (out.length ? out[out.length - 1].endMs : 20000));
   }
 
+  // =========================================================================
+  // Task 2: Post-processing Refine SOP Validator (Discard + Corrected ASR + ITN [Y/M|src|out] + Filler {A|w})
+  // =========================================================================
+  const ES_PT_FIXED_PHRASES = [
+    "un poco", "un par de", "un montón de", "más de un", "ni un solo",
+    "de una vez", "en un momento", "una vez que", "uno a uno", "uno por uno",
+    "uno tras otro", "cada uno", "uno mismo", "una especie de", "un tipo de",
+    "um pouco", "um par de", "um monte de", "mais de um", "nem um só",
+    "de uma vez", "em um momento", "uma vez que", "um a um", "cada um", "um mesmo"
+  ];
+
+  function restoreRefineTextToPlain(postText) {
+    let s = String(postText || "");
+    // Replace [Y|src|out] and [M|src|out] with src
+    s = s.replace(/\[[YM]\|([^|\]]+)\|[^|\]]*\]/g, "$1");
+    // Replace {A|filler} with filler
+    s = s.replace(/\{A\|([^|}]+)\}/g, "$1");
+    // Strip punctuation for plain comparison against Corrected ASR
+    s = s.replace(/[.,!?;:"()—–/\\…，。！？；：、“”‘’（）【】《》「」『』¿¡،؛؟]/g, " ");
+    return normalizeWs(s);
+  }
+
+  function validateRefineState(state) {
+    const errors = [];
+    const warnings = [];
+    const decision = state.decision || ""; // "keep" | "discard" | ""
+    const reasons = Array.isArray(state.discardReasons) ? state.discardReasons : [];
+    const discardRemark = (state.discardRemark || "").trim();
+    const correctedAsr = (state.correctedAsr || "").trim();
+    const postProcessed = (state.postProcessed || "").trim();
+    const lang = (state.language || "").toUpperCase();
+
+    if (decision !== "keep" && decision !== "discard") {
+      errors.push("未选择「保留并转写 (Non-discard)」或「丢弃 (Discard)」");
+      return { passed: false, errors, warnings };
+    }
+
+    if (decision === "discard") {
+      if (reasons.length === 0) {
+        errors.push("已选择「丢弃」，但未勾选任何丢弃原因（至少选 1 项）");
+      }
+      if (reasons.includes("other") && !discardRemark) {
+        errors.push("丢弃原因包含「其他 (Other)」，必须填写丢弃说明");
+      }
+      if (correctedAsr) {
+        errors.push("已选择「丢弃」，左侧 Corrected ASR 必须保持为空");
+      }
+      if (postProcessed) {
+        errors.push("已选择「丢弃」，右侧后处理结果必须保持为空");
+      }
+      return { passed: errors.length === 0, errors, warnings };
+    }
+
+    // decision === "keep"
+    if (reasons.length > 0 || discardRemark) {
+      errors.push("已选择「保留并转写」，丢弃原因和丢弃说明必须为空");
+    }
+
+    // 1. Validate Corrected ASR (plain text, no punctuation, no digits, no tags)
+    if (!correctedAsr) {
+      errors.push("左侧 Corrected ASR 为空（必填）");
+    } else {
+      if (/\[[YM]\||\{A\|/.test(correctedAsr)) {
+        errors.push("左侧 Corrected ASR 禁止提前写 [Y|...]、[M|...] 或 {A|...} 标签");
+      }
+      const asrCheck = validateAsrText(correctedAsr, lang);
+      errors.push(...asrCheck.errors);
+      warnings.push(...asrCheck.warnings);
+    }
+
+    // 2. Validate Post-processing Result
+    if (!postProcessed) {
+      errors.push("右侧后处理结果（ITN / 停顿词标注）为空（必填）");
+      return { passed: errors.length === 0, errors, warnings };
+    }
+
+    if (/[［］｛｝｜]/.test(postProcessed)) {
+      errors.push("后处理结果包含全角符号（［ ］ ｛ ｝ ｜），必须使用半角 [ ] { } |");
+    }
+
+    // Scan brackets & braces for pairing and nesting
+    const stack = [];
+    const itnTags = [];
+    const fillerTags = [];
+    for (let i = 0; i < postProcessed.length; i++) {
+      const ch = postProcessed[i];
+      if (ch === "[" || ch === "{") {
+        if (stack.length > 0) {
+          errors.push(`不允许标签嵌套（位置 ${i}：不能在标签内部再开 '${ch}'）`);
+        }
+        stack.push({ ch, start: i });
+      } else if (ch === "]" || ch === "}") {
+        const expectedOpen = ch === "]" ? "[" : "{";
+        if (stack.length === 0 || stack[stack.length - 1].ch !== expectedOpen) {
+          errors.push(`括号未成对闭合（位置 ${i} 遇到 '${ch}'）`);
+        } else {
+          const open = stack.pop();
+          const raw = postProcessed.slice(open.start, i + 1);
+          const inner = postProcessed.slice(open.start + 1, i);
+          if (ch === "]") itnTags.push({ raw, inner });
+          else fillerTags.push({ raw, inner });
+        }
+      }
+    }
+    if (stack.length > 0) {
+      errors.push(`存在未闭合的左括号 '${stack[stack.length - 1].ch}'`);
+    }
+
+    // Validate ITN tags: [Y|src|out] or [M|src|out]
+    const asrLower = normalizeWs(correctedAsr).toLowerCase();
+    for (const tag of itnTags) {
+      const parts = tag.inner.split("|");
+      if (parts.length !== 3) {
+        errors.push(`ITN 标签格式错误（必须为 [Y|原文|结果] 或 [M|原文|结果]）：${tag.raw}`);
+        continue;
+      }
+      const [flag, src, out] = parts;
+      if (flag !== "Y" && flag !== "M") {
+        errors.push(`ITN 标签前缀必须为 Y 或 M：${tag.raw}`);
+      }
+      if (!src.trim()) errors.push(`ITN 标签原文为空：${tag.raw}`);
+      if (!out.trim()) errors.push(`ITN 标签结果为空：${tag.raw}`);
+      if (asrLower && src.trim() && !asrLower.includes(normalizeWs(src).toLowerCase())) {
+        errors.push(`ITN 标签原文未在左侧 Corrected ASR 中找到：${tag.raw}`);
+      }
+      if (/[.,!?;:。，！？；：、]$/.test(out.trim())) {
+        warnings.push(`ITN 标签结果末尾含标点（建议标点放标签外）：${tag.raw}`);
+      }
+    }
+
+    // Validate Filler tags: {A|filler}
+    for (const tag of fillerTags) {
+      const parts = tag.inner.split("|");
+      if (parts.length !== 2 || parts[0] !== "A" || !parts[1].trim()) {
+        errors.push(`停顿词标签必须严格为 {A|停顿词}（左侧固定 A 且内容非空）：${tag.raw}`);
+      } else if (asrLower && !asrLower.includes(normalizeWs(parts[1]).toLowerCase())) {
+        errors.push(`停顿词原文未在左侧 Corrected ASR 中找到：${tag.raw}`);
+      }
+    }
+
+    // Rule 2: Restored text MUST match Corrected ASR
+    if (correctedAsr && errors.filter((e) => e.includes("嵌套") || e.includes("闭合")).length === 0) {
+      const restored = stripWs(restoreRefineTextToPlain(postProcessed)).toLowerCase();
+      const expected = stripWs(correctedAsr).toLowerCase();
+      if (restored !== expected) {
+        let idx = 0;
+        const minLen = Math.min(restored.length, expected.length);
+        while (idx < minLen && restored[idx] === expected[idx]) idx++;
+        errors.push(
+          `去掉标签和标点后与左侧 Corrected ASR 不一致（位置 ${idx}）：期望 "...${expected.slice(Math.max(0, idx - 10), idx + 20)}..."，还原为 "...${restored.slice(Math.max(0, idx - 10), idx + 20)}..."`
+        );
+      }
+    }
+
+    // Punctuation check
+    if (!/[.!?。！？؟]$/.test(postProcessed)) {
+      warnings.push("右侧后处理结果末尾缺少句末标点（按 SOP 需补齐标点符号）");
+    }
+
+    // ES / PT fixed-phrase over-conversion check
+    if (lang.startsWith("ES") || lang.startsWith("PT")) {
+      const lowPost = postProcessed.toLowerCase();
+      for (const phrase of ES_PT_FIXED_PHRASES) {
+        const words = phrase.split(" ");
+        const numWord = words.find((w) => ["un", "una", "uno", "um", "uma"].includes(w));
+        if (numWord && lowPost.includes(`[m|${numWord}|1]`)) {
+          const restoredLow = restoreRefineTextToPlain(postProcessed).toLowerCase();
+          if (restoredLow.includes(phrase)) {
+            warnings.push(`西/葡语防过转提醒：固定短语 "${phrase}" 中的 "${numWord}" 应保留不转（命中最高优先级规则）`);
+          }
+        }
+      }
+    }
+
+    return { passed: errors.length === 0, errors, warnings };
+  }
+
   const SopRules = {
     normalizeWs,
     stripWs,
@@ -682,7 +859,9 @@
     splitItnSentences,
     reconcileUtterancesWithItn,
     enforceMaxUtteranceDuration,
-    normalizeTimings
+    normalizeTimings,
+    restoreRefineTextToPlain,
+    validateRefineState
   };
 
   global.SopRules = SopRules;

@@ -76,7 +76,7 @@
     <div class="asr-header" id="asr-header-drag">
       <div class="asr-header-title">
         <span>🎙️ Big ASR 助手</span>
-        <span class="asr-badge">v1.0.14</span>
+        <span class="asr-badge" id="asr-mode-badge">v1.1.0</span>
       </div>
       <div class="asr-header-actions">
         <button class="asr-icon-btn" id="asr-btn-collapse" title="折叠/展开面板">−</button>
@@ -97,7 +97,7 @@
         <div>题目: <b id="asr-meta-id">-</b></div>
         <div>语种: <b id="asr-meta-lang">-</b></div>
         <div>时长: <b id="asr-meta-dur">-</b></div>
-        <div>片段: <b id="asr-meta-seg">-</b></div>
+        <div id="asr-meta-fourth">片段: <b id="asr-meta-seg">-</b></div>
       </div>
 
       <div class="asr-settings asr-hidden" id="asr-settings-box">
@@ -111,7 +111,7 @@
 
       <div class="asr-status info" id="asr-status">就绪：点击下方步骤开始半自动标注（绝不自动提交）。</div>
 
-      <div class="asr-steps">
+      <div class="asr-steps" id="cut-steps">
         <button class="asr-btn asr-btn-primary" id="step-1-asr">
           <span>① 听音预标 ASR-text & 对比 ref_text</span><span>▶</span>
         </button>
@@ -125,6 +125,21 @@
           <span>④ 第12节提交前全检</span><span>✓</span>
         </button>
         <button class="asr-btn" id="step-save-draft">
+          <span>💾 暂存草稿（安全，不提交）</span><span>⌘S</span>
+        </button>
+      </div>
+
+      <div class="asr-steps asr-hidden" id="refine-steps">
+        <button class="asr-btn asr-btn-primary" id="refine-step-1">
+          <span>① 听音判留弃 + 预标 ASR & 后处理</span><span>▶</span>
+        </button>
+        <button class="asr-btn" id="refine-step-2">
+          <span>② 触发平台 Generate from ASR</span><span>▶</span>
+        </button>
+        <button class="asr-btn asr-btn-success" id="refine-step-3">
+          <span>③ Refine 全量校验 + 平台格式校验</span><span>✓</span>
+        </button>
+        <button class="asr-btn" id="refine-save-draft">
           <span>💾 暂存草稿（安全，不提交）</span><span>⌘S</span>
         </button>
       </div>
@@ -159,24 +174,39 @@
   }
 
   function setBusy(busy) {
-    ["step-1-asr", "step-2-itn", "step-3-align", "step-4-audit", "step-save-draft"].forEach((id) => {
-      $(id).disabled = busy;
+    [
+      "step-1-asr", "step-2-itn", "step-3-align", "step-4-audit", "step-save-draft",
+      "refine-step-1", "refine-step-2", "refine-step-3", "refine-save-draft"
+    ].forEach((id) => {
+      const el = $(id);
+      if (el) el.disabled = busy;
     });
   }
 
   function refreshMeta() {
-    const state = AidpDom.readPageState();
+    const mode = AidpDom.detectMode();
+    const isRefine = mode === "refine";
+    $("cut-steps").classList.toggle("asr-hidden", isRefine);
+    $("refine-steps").classList.toggle("asr-hidden", !isRefine);
+    $("asr-mode-badge").textContent = isRefine ? "Refine v1.1.0" : "Cut v1.1.0";
+
+    const state = isRefine ? AidpDom.readRefineState() : AidpDom.readPageState();
     $("asr-meta-id").textContent = state.itemId ? state.itemId.slice(-8) : "-";
     $("asr-meta-lang").textContent = state.language || "-";
     $("asr-meta-dur").textContent = state.totalDurationMs ? (state.totalDurationMs / 1000).toFixed(1) + "s" : "-";
-    $("asr-meta-seg").textContent = `${state.utterances.length} 段`;
+    if (isRefine) {
+      const decText = state.decision === "keep" ? "保留" : state.decision === "discard" ? "丢弃" : "未选";
+      $("asr-meta-fourth").innerHTML = `状态: <b id="asr-meta-seg">${decText}</b>`;
+    } else {
+      $("asr-meta-fourth").innerHTML = `片段: <b id="asr-meta-seg">${state.utterances.length} 段</b>`;
+    }
 
     if (state.itemId && state.itemId !== lastItemId) {
       lastItemId = state.itemId;
       lastAsrResult = null;
       $("asr-diff-section").classList.add("asr-hidden");
       $("asr-audit-section").classList.add("asr-hidden");
-      setStatus(`已切换到题目 ${state.itemId} (${state.language})，可开始标注。`, "info");
+      setStatus(`已切换到题目 ${state.itemId} (${state.language} · ${isRefine ? "后处理 Refine" : "Big ASR 切分"})，可开始标注。`, "info");
     }
     return state;
   }
@@ -525,12 +555,109 @@
   });
 
   // Safe Draft Save (never Submit)
-  $("step-save-draft").addEventListener("click", () => {
+  function handleSaveDraftClick() {
     try {
       AidpDom.clickSaveDraft();
       setStatus("已触发页面「暂存」（未提交）。", "ok");
     } catch (err) {
       setStatus("暂存失败：" + err.message, "err");
+    }
+  }
+  $("step-save-draft").addEventListener("click", handleSaveDraftClick);
+  $("refine-save-draft").addEventListener("click", handleSaveDraftClick);
+
+  // =========================================================================
+  // Task 2 (Post-processing Refine) Button Handlers
+  // =========================================================================
+  $("refine-step-1").addEventListener("click", async () => {
+    setBusy(true);
+    try {
+      const state = refreshMeta();
+      setStatus("正在拉取当前题目音频并分析波形...", "info");
+      const audio = await ensureAudioLoaded(state.audioUrl);
+      const durationSec = (audio.vad?.durationMs || state.totalDurationMs || 0) / 1000;
+      const kb = Math.round((audio.byteLength || 0) / 1024);
+
+      setStatus(`正在调用云端模型判留弃并生成 Refine 标注 (${state.language}, ${durationSec.toFixed(1)}s, ${kb}KB)...`, "info");
+      const res = await sendBgMessage({
+        type: "ANALYZE_REFINE",
+        payload: {
+          language: state.language,
+          originalAsr: state.originalAsr,
+          audioBase64: audio.base64,
+          mimeType: audio.mimeType,
+          durationSec
+        }
+      });
+
+      if (res.decision === "discard") {
+        await AidpDom.applyRefineDiscard(res.discard_reasons, res.discard_remark);
+        const after = refreshMeta();
+        const audit = SopRules.validateRefineState(after);
+        renderAudit(audit.errors, audit.warnings);
+        setStatus(`① 模型建议【丢弃】(${res.discard_reasons.join(", ")})，已自动勾选原因。请听音复核后手动提交！`, "warn");
+        return;
+      }
+
+      renderDiff(state.originalAsr, res.corrected_asr, res.diff_summary, "");
+      await AidpDom.applyRefineKeep(res.corrected_asr, res.post_processed);
+      const after = refreshMeta();
+      const audit = SopRules.validateRefineState(after);
+      renderAudit(audit.errors, audit.warnings);
+
+      // Also trigger platform's native Validate Format button so rendered preview updates immediately
+      try {
+        await AidpDom.clickRefineValidateFormat();
+      } catch (_) {}
+
+      setStatus(
+        audit.passed
+          ? "① 已自动选「保留」并回填左侧 ASR + 右侧后处理结果，SOP 校验通过 ✓！请听音复核后手动提交。"
+          : `① 已自动回填左侧 ASR + 右侧后处理，但发现 ${audit.errors.length} 项格式异常，请查看下方报告修正。`,
+        audit.passed ? "ok" : "warn"
+      );
+    } catch (err) {
+      setStatus("① Refine 预标失败：" + err.message, "err");
+    } finally {
+      setBusy(false);
+    }
+  });
+
+  $("refine-step-2").addEventListener("click", async () => {
+    setBusy(true);
+    try {
+      setStatus("正在触发平台「Generate from ASR」...", "info");
+      await AidpDom.clickRefineGenerateItn();
+      const after = refreshMeta();
+      const audit = SopRules.validateRefineState(after);
+      renderAudit(audit.errors, audit.warnings);
+      setStatus("② 已触发平台推荐生成并完成 SOP 体检，请核对标签与标点。", audit.passed ? "ok" : "warn");
+    } catch (err) {
+      setStatus("② 触发 Generate from ASR 失败：" + err.message, "err");
+    } finally {
+      setBusy(false);
+    }
+  });
+
+  $("refine-step-3").addEventListener("click", async () => {
+    setBusy(true);
+    try {
+      const state = refreshMeta();
+      const audit = SopRules.validateRefineState(state);
+      renderAudit(audit.errors, audit.warnings);
+      if (state.decision === "keep") {
+        try {
+          await AidpDom.clickRefineValidateFormat();
+        } catch (_) {}
+      }
+      setStatus(
+        audit.passed
+          ? "③ 后处理全量校验通过 ✓！确认音频与标签无误后可手动点「提交」。"
+          : `③ 发现 ${audit.errors.length} 项阻断错误，请按下方报告修正后再提交。`,
+        audit.passed ? "ok" : "err"
+      );
+    } finally {
+      setBusy(false);
     }
   });
 

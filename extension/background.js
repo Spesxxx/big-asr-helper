@@ -504,6 +504,90 @@ function handlePerformAutoUpdate(downloadUrl) {
   });
 }
 
+function normalizeRefineResponse(raw) {
+  let obj = Array.isArray(raw) ? raw[0] : raw;
+  if (obj && typeof obj === "object" && obj.data && typeof obj.data === "object" && !obj.decision) {
+    obj = obj.data;
+  }
+  if (!obj || typeof obj !== "object") return { decision: "", _raw: raw };
+  const decision = String(obj.decision || "").toLowerCase().trim();
+  return {
+    decision: decision === "discard" ? "discard" : "keep",
+    discard_reasons: Array.isArray(obj.discard_reasons) ? obj.discard_reasons.map(String) : [],
+    discard_remark: String(obj.discard_remark || "").trim(),
+    corrected_asr: String(obj.corrected_asr ?? obj.asr_text ?? "").trim(),
+    post_processed: String(obj.post_processed ?? obj.itn_text ?? "").trim(),
+    diff_summary: String(obj.diff_summary ?? obj.summary ?? "").trim(),
+    _raw: raw
+  };
+}
+
+async function handleAnalyzeRefine({ language, originalAsr, audioBase64, mimeType, durationSec }) {
+  const config = await getEffectiveConfig();
+  const langUpper = (language || "UNKNOWN").toUpperCase();
+  const esPtExtra = (langUpper.startsWith("ES") || langUpper.startsWith("PT"))
+    ? `\nSpecial Spanish/Portuguese Rule (PRECISION OVER RECALL for un/una/uno & um/uma):
+- Default KEEP literal un/una/uno/um/uma (do NOT convert to 1).
+- NEVER convert inside fixed phrases (un poco, un par de, un montón de, ni un solo, de una vez, en un momento, uno a uno as "one by one", cada uno, um pouco, nem um só, de uma vez, cada um).
+- Convert to [M|...|1] ONLY with strong numeric signals: numbering slot (página uno -> página [M|uno|1]), compound number tail (veintiún -> [M|veintiún|21]), math/score/digit reading, exact measurement with adverb (exactamente un kilo), date/time (el 1 de enero, a la 1), or explicit contrast (solo 1 problema, no 2).`
+    : "";
+
+  const prompt = `You are a professional multilingual ASR Post-processing Refine annotator strictly following "后处理refine规则文档".
+
+Task metadata:
+- Target language code: ${langUpper}
+- Audio duration: ${durationSec ? durationSec.toFixed(2) + "s" : "unknown"}
+- Original ASR (for reference ONLY — may have errors, punctuation, or Arabic digits):
+"""
+${originalAsr || ""}
+"""
+
+Step 1 — Keep vs Discard Decision:
+Determine whether to "keep" or "discard" based on the actual audio.
+Only choose "discard" if one or more of these exact reason codes apply:
+- "unclear_over_20_percent": >20% of speech is unintelligible
+- "strong_accent_unclear": strong accent makes speech unintelligible
+- "noise_or_overlap_unclear": background noise or overlapping speech makes audio unintelligible
+- "low_fast_scream_mic_unclear": low volume, fast speech, screaming, or mic noise makes audio unintelligible
+- "modal_sound_over_20_percent": crying/laughter/non-transcribed sounds >20%
+- "sound_effect_unclear": speed/pitch audio effects make speech unintelligible
+- "clear_song_lyrics": song is playing with clearly audible lyrics
+- "non_target_language": contains non-target language
+- "personal_data": contains sensitive personal information (PII)
+- "other": other reason (must explain in discard_remark)
+
+If "discard": set corrected_asr="" and post_processed="".
+
+Step 2 & 3 — If "keep":
+1. "corrected_asr" (Left box): faithful full transcription of actual audio. MUST be plain text with NO punctuation, NO Arabic numerals (spell out all spoken numbers in target language), and NO [Y|...]/[M|...]/{A|...} tags.
+2. "post_processed" (Right box — final submission): based strictly on corrected_asr, add:
+   - ITN tags: [Y|exact ASR source|normalized output] for structured ITN (dates, years, percentages, currency, time, units, formulas, digit strings, emails) or [M|exact ASR source|normalized output] for cardinal/number conversions.
+   - Filler word tags: {A|exact filler word} (e.g. {A|um}, {A|嗯}, {A|어}, {A|あの}, {A|este}). Prefix MUST be "A".
+   - Proper final punctuation (periods, commas, question marks, etc.) placed OUTSIDE tags.
+   - Half-width brackets [ ] { } | ONLY. NO nesting.
+   - CRITICAL: Removing all tags (restoring source inside [Y/M|src|out] and filler inside {A|filler}) and removing punctuation MUST reconstruct corrected_asr 100% identically!${esPtExtra}
+
+Return ONLY valid JSON:
+{
+  "decision": "keep",
+  "discard_reasons": [],
+  "discard_remark": "",
+  "corrected_asr": "plain corrected transcription without punctuation or digits",
+  "post_processed": "final text with [Y|src|out], [M|src|out], {A|filler}, and punctuation.",
+  "diff_summary": "简短中文总结：留/弃结论、ASR修正点及ITN/停顿词标注说明"
+}`;
+
+  let res = normalizeRefineResponse(await callGeminiWithAudio(config, prompt, audioBase64, mimeType));
+  if (res.decision === "keep" && !res.corrected_asr) {
+    res = normalizeRefineResponse(await callGeminiWithAudio(config, prompt, audioBase64, mimeType, 256, true));
+  }
+  if (res.decision === "keep" && !res.corrected_asr) {
+    throw new Error(`模型未返回 corrected_asr（原始返回：${JSON.stringify(res._raw).slice(0, 180)}）`);
+  }
+  delete res._raw;
+  return res;
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
     try {
@@ -512,6 +596,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: true, data: res });
       } else if (msg.type === "ANALYZE_ASR") {
         const res = await handleAnalyzeAsr(msg.payload);
+        sendResponse({ ok: true, data: res });
+      } else if (msg.type === "ANALYZE_REFINE") {
+        const res = await handleAnalyzeRefine(msg.payload);
         sendResponse({ ok: true, data: res });
       } else if (msg.type === "ALIGN_UTTERANCES") {
         const res = await handleAlignUtterances(msg.payload);

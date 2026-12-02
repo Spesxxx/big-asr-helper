@@ -135,6 +135,9 @@
         return t;
       }
     }
+    // Fallback for Refine task headers like "KR-ASR后处理Refine-2", "ES-ASR后处理..."
+    const m = getAllBodyText().match(/\b([A-Z]{2,3})[-_ ]?ASR/);
+    if (m) return m[1];
     return "UNKNOWN";
   }
 
@@ -148,8 +151,8 @@
   }
 
   function getAudioUrl() {
-    // 1. Signed audio URL printed in the active queue card / page text
-    const urlRegex = /https?:\/\/[^\s"'<>]*bytetos\.com[^\s"'<>]+/gi;
+    // 1. Signed audio URL printed in the active queue card / page text (bytetos.com or ibytedtos.com)
+    const urlRegex = /https?:\/\/[^\s"'<>]*(?:i?bytetos\.com)[^\s"'<>]+/gi;
     const allMatches = getAllBodyText().match(urlRegex) || [];
     for (const u of allMatches) {
       const cleaned = u.trim().replace(/[.,;)]+$/, "");
@@ -183,9 +186,17 @@
 
   function getTotalDurationMs() {
     const allText = getAllBodyText();
-    const m1 = allText.match(/\d{2}:\d{2}\.\d{3}\s*\/\s*(\d{2}:\d{2}\.\d{3})/);
+    const m1 = allText.match(/\d{1,2}:\d{2}\.\d{3}\s*\/\s*(\d{1,2}:\d{2}\.\d{3})/);
     if (m1 && global.SopRules) {
       const ms = global.SopRules.timestampToMs(m1[1]);
+      if (ms > 0) return ms;
+    }
+    // Refine mode waveform wrapper: "总时长0:01.932"
+    const waveWrap = deepQuerySelector('[data-field-id="audio-waveform-wrapper"]');
+    const waveText = waveWrap ? (waveWrap.textContent || "") : allText;
+    const mRef = waveText.match(/总时长\s*(\d{1,2}:\d{2}\.\d{3})/);
+    if (mRef && global.SopRules) {
+      const ms = global.SopRules.timestampToMs(mRef[1]);
       if (ms > 0) return ms;
     }
     const m2 = allText.match(/Duration\s+(\d+(?:\.\d+)?)s/i);
@@ -565,7 +576,138 @@
     }
   }
 
+  // =========================================================================
+  // Task Mode Auto-Detection & Task 2 (Post-processing Refine) DOM Helpers
+  // =========================================================================
+  function detectMode() {
+    if (
+      deepQuerySelector('[data-field-id="keep-or-discard-group"]') ||
+      deepQuerySelector('[data-field-id="corrected-asr-textarea"]') ||
+      deepQuerySelector('[data-field-id="itn-recommendation-textarea"]')
+    ) {
+      return "refine";
+    }
+    return "cut";
+  }
+
+  function getRefineOriginalAsr() {
+    // 1. Check active queue card snippet in left sidebar (class*="item-content-")
+    const queueText = deepQuerySelector('div[class*="item-content-"]');
+    // 2. Also look inside Shadow DOM near copy-raw-to-corrected-btn for the full Original ASR text
+    const copyBtn = deepQuerySelector('button[data-field-id="copy-raw-to-corrected-btn"]');
+    if (copyBtn) {
+      let box = copyBtn.parentElement;
+      for (let d = 0; d < 5 && box; d++) {
+        const blocks = Array.from(box.querySelectorAll("div, p, pre, span")).filter((el) => {
+          if (el.children.length > 0) return false;
+          const t = (el.textContent || "").trim();
+          if (!t || t.length < 2) return false;
+          if (/^Copy|^Original|^原始|^Audio|^播放|^总时长|^https?:\/\//i.test(t)) return false;
+          return true;
+        });
+        if (blocks.length > 0) {
+          blocks.sort((a, b) => b.textContent.length - a.textContent.length);
+          return blocks[0].textContent.trim();
+        }
+        box = box.parentElement;
+      }
+    }
+    return queueText ? (queueText.textContent || "").trim() : "";
+  }
+
+  function readRefineState() {
+    const keepRadio = deepQuerySelector('input[type="radio"][value="keep"]');
+    const discRadio = deepQuerySelector('input[type="radio"][value="discard"]');
+    const decision = keepRadio?.checked ? "keep" : discRadio?.checked ? "discard" : "";
+
+    const reasonGroup = deepQuerySelector('[data-field-id="discard-reason-group"]');
+    const discardReasons = reasonGroup
+      ? Array.from(reasonGroup.querySelectorAll('input[type="checkbox"]:checked')).map((el) => el.value)
+      : [];
+
+    const corrTa = deepQuerySelector('textarea[data-field-id="corrected-asr-textarea"]');
+    const itnTa = deepQuerySelector('textarea[data-field-id="itn-recommendation-textarea"]');
+    const remTa = deepQuerySelector('textarea[data-field-id="discard-remark-textarea"]');
+
+    return {
+      mode: "refine",
+      itemId: getItemId(),
+      language: getLanguageCode(),
+      audioUrl: getAudioUrl(),
+      totalDurationMs: getTotalDurationMs(),
+      originalAsr: getRefineOriginalAsr(),
+      decision,
+      discardReasons,
+      discardRemark: remTa ? remTa.value : "",
+      correctedAsr: corrTa ? corrTa.value : "",
+      postProcessed: itnTa ? itnTa.value : ""
+    };
+  }
+
+  async function selectRefineDecision(decision) {
+    const radio = deepQuerySelector(`input[type="radio"][value="${decision}"]`);
+    if (!radio) throw new Error(`未找到 ${decision} 单选按钮`);
+    if (!radio.checked) {
+      radio.click();
+      await sleep(300);
+    }
+  }
+
+  async function applyRefineKeep(correctedAsr, postProcessed) {
+    await selectRefineDecision("keep");
+    let corrTa = deepQuerySelector('textarea[data-field-id="corrected-asr-textarea"]');
+    let itnTa = deepQuerySelector('textarea[data-field-id="itn-recommendation-textarea"]');
+    if (!corrTa || !itnTa) {
+      await sleep(350);
+      corrTa = deepQuerySelector('textarea[data-field-id="corrected-asr-textarea"]');
+      itnTa = deepQuerySelector('textarea[data-field-id="itn-recommendation-textarea"]');
+    }
+    if (!corrTa) throw new Error("未找到 Corrected ASR 输入框 (corrected-asr-textarea)");
+    if (correctedAsr != null) setReactTextareaValue(corrTa, correctedAsr);
+    if (itnTa && postProcessed != null) setReactTextareaValue(itnTa, postProcessed);
+  }
+
+  async function applyRefineDiscard(reasons, remark) {
+    await selectRefineDecision("discard");
+    await sleep(300);
+    const group = deepQuerySelector('[data-field-id="discard-reason-group"]');
+    if (group) {
+      const wanted = new Set(reasons || []);
+      const boxes = Array.from(group.querySelectorAll('input[type="checkbox"]'));
+      for (const box of boxes) {
+        const shouldCheck = wanted.has(box.value);
+        if (box.checked !== shouldCheck) {
+          box.click();
+          await sleep(80);
+        }
+      }
+    }
+    const remTa = deepQuerySelector('textarea[data-field-id="discard-remark-textarea"]');
+    if (remTa && remark != null) {
+      setReactTextareaValue(remTa, remark);
+    }
+  }
+
+  async function clickRefineGenerateItn() {
+    const btn =
+      deepQuerySelector('button[data-field-id="generate-itn-btn"]') ||
+      deepQuerySelector('button[data-field-id="regenerate-itn-btn"]');
+    if (!btn) throw new Error("未找到 Generate from ASR 按钮（请先选择 Non-discard 并填写 Corrected ASR）");
+    btn.click();
+    await sleep(600);
+    const itnTa = deepQuerySelector('textarea[data-field-id="itn-recommendation-textarea"]');
+    return itnTa ? itnTa.value : "";
+  }
+
+  async function clickRefineValidateFormat() {
+    const btn = deepQuerySelector('button[data-field-id="validate-itn-btn"]');
+    if (!btn) throw new Error("未找到 Validate Format 按钮");
+    btn.click();
+    await sleep(300);
+  }
+
   global.AidpDom = {
+    detectMode,
     readPageState,
     setAsrText,
     setItnText,
@@ -574,6 +716,11 @@
     clickConfirmLatestAsr,
     clickSaveDraft,
     clearAllSegments,
-    applyUtterancesToPage
+    applyUtterancesToPage,
+    readRefineState,
+    applyRefineKeep,
+    applyRefineDiscard,
+    clickRefineGenerateItn,
+    clickRefineValidateFormat
   };
 })(typeof globalThis !== "undefined" ? globalThis : window);
