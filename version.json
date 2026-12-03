@@ -1,5 +1,5 @@
 {
-  "version": "1.1.1",
+  "version": "1.1.2",
   "download_url": "https://github.com/Spesxxx/big-asr-helper/releases/latest/download/big-asr-helper-extension.zip",
-  "notes": "v1.1.1：针对云端 API 429/503 上游拥堵增加自动退避重试（2s/4s/7s）"
+  "notes": "v1.1.2：默认模型切换至实测可用的 gemini-3.7-flash，并支持多模型自动容灾切换（3.7 → 3.6 → 3.5 → 3-flash-preview）"
 }

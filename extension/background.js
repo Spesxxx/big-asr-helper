@@ -6,7 +6,12 @@ importScripts("config.js");
 async function getEffectiveConfig() {
   return new Promise((resolve) => {
     chrome.storage.local.get(["asrConfig"], (res) => {
-      resolve({ ...ASR_DEFAULT_CONFIG, ...(res.asrConfig || {}) });
+      const merged = { ...ASR_DEFAULT_CONFIG, ...(res.asrConfig || {}) };
+      // Auto-migrate deprecated model name if previously saved in local storage
+      if (merged.GEMINI_MODEL === "gemini-3.8-flash") {
+        merged.GEMINI_MODEL = ASR_DEFAULT_CONFIG.GEMINI_MODEL;
+      }
+      resolve(merged);
     });
   });
 }
@@ -156,16 +161,17 @@ async function callGeminiViaOpenAi(config, promptText, audioBase64, mimeType, ti
   }
 }
 
-async function callGeminiWithAudio(config, promptText, audioBase64, mimeType, thinkingBudgetOverride, forceOpenAi = false) {
-  const fullTimeout = config.TIMEOUT_MS || 90000;
+async function callSingleModelWithAudio(config, modelName, promptText, audioBase64, mimeType, thinkingBudgetOverride, forceOpenAi = false) {
+  const modelCfg = { ...config, GEMINI_MODEL: modelName };
+  const fullTimeout = modelCfg.TIMEOUT_MS || 90000;
   const nativeTimeout = Math.min(55000, fullTimeout);
 
   if (forceOpenAi) {
-    return await callGeminiViaOpenAi(config, promptText, audioBase64, mimeType, fullTimeout);
+    return await callGeminiViaOpenAi(modelCfg, promptText, audioBase64, mimeType, fullTimeout);
   }
 
-  const nativeUrl = deriveGeminiNativeUrl(config.GEMINI_BASE_URL, config.GEMINI_MODEL, config.GEMINI_API_KEY);
-  const budget = thinkingBudgetOverride !== undefined ? thinkingBudgetOverride : Number(config.THINKING_BUDGET ?? 0);
+  const nativeUrl = deriveGeminiNativeUrl(modelCfg.GEMINI_BASE_URL, modelCfg.GEMINI_MODEL, modelCfg.GEMINI_API_KEY);
+  const budget = thinkingBudgetOverride !== undefined ? thinkingBudgetOverride : Number(modelCfg.THINKING_BUDGET ?? 0);
   const generationConfig = {
     temperature: 0.1,
     maxOutputTokens: 8192,
@@ -199,9 +205,8 @@ async function callGeminiWithAudio(config, promptText, audioBase64, mimeType, th
       nativeTimeout
     );
   } catch (netErr) {
-    // Native endpoint timed out or dropped -> retry with a FRESH timeout on OpenAI channel
     await cdpSleep(600);
-    return await callGeminiViaOpenAi(config, promptText, audioBase64, mimeType, fullTimeout);
+    return await callGeminiViaOpenAi(modelCfg, promptText, audioBase64, mimeType, fullTimeout);
   }
 
   if (resp.ok) {
@@ -214,20 +219,40 @@ async function callGeminiWithAudio(config, promptText, audioBase64, mimeType, th
       .join("");
 
     if (!textPart) {
-      return await callGeminiViaOpenAi(config, promptText, audioBase64, mimeType, fullTimeout);
+      return await callGeminiViaOpenAi(modelCfg, promptText, audioBase64, mimeType, fullTimeout);
     }
     try {
       return extractJsonFromText(textPart);
     } catch (parseErr) {
       if (thinkingBudgetOverride === undefined) {
-        return await callGeminiWithAudio(config, promptText, audioBase64, mimeType, 0, false);
+        return await callSingleModelWithAudio(modelCfg, modelName, promptText, audioBase64, mimeType, 0, false);
       }
-      return await callGeminiViaOpenAi(config, promptText, audioBase64, mimeType, fullTimeout);
+      return await callGeminiViaOpenAi(modelCfg, promptText, audioBase64, mimeType, fullTimeout);
     }
   }
 
-  // Fallback to OpenAI-compatible data URI format when native channel returns 4xx/5xx
-  return await callGeminiViaOpenAi(config, promptText, audioBase64, mimeType, fullTimeout);
+  return await callGeminiViaOpenAi(modelCfg, promptText, audioBase64, mimeType, fullTimeout);
+}
+
+async function callGeminiWithAudio(config, promptText, audioBase64, mimeType, thinkingBudgetOverride, forceOpenAi = false) {
+  const candidates = [config.GEMINI_MODEL, ...(config.FALLBACK_MODELS || [])].filter(
+    (m, i, arr) => m && arr.indexOf(m) === i
+  );
+  let lastErr = null;
+  for (const modelName of candidates) {
+    try {
+      return await callSingleModelWithAudio(config, modelName, promptText, audioBase64, mimeType, thinkingBudgetOverride, forceOpenAi);
+    } catch (err) {
+      lastErr = err;
+      const msg = String(err?.message || "");
+      // Switch to next fallback model automatically on model_not_found (404), congestion (429/503), or timeout
+      if (/HTTP (404|429|502|503|504)|model_not_found|upstream_saturated|超时/i.test(msg)) {
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr || new Error("所有候选模型均调用失败");
 }
 
 async function handleFetchAudio(audioUrl) {

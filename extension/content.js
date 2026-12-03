@@ -188,7 +188,7 @@
     const isRefine = mode === "refine";
     $("cut-steps").classList.toggle("asr-hidden", isRefine);
     $("refine-steps").classList.toggle("asr-hidden", !isRefine);
-    $("asr-mode-badge").textContent = isRefine ? "Refine v1.1.1" : "Cut v1.1.1";
+    $("asr-mode-badge").textContent = isRefine ? "Refine v1.1.2" : "Cut v1.1.2";
 
     const state = isRefine ? AidpDom.readRefineState() : AidpDom.readPageState();
     $("asr-meta-id").textContent = state.itemId ? state.itemId.slice(-8) : "-";
